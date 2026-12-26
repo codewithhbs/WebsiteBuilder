@@ -6,10 +6,10 @@ const asyncHandler = require("../middlewares/asyncHandler");
 const { writeAudit } = require("../utils/audit");
 const { uploadBuffer, deleteFile, deleteMultiple } = require("../utils/uploadToCloudinary");
 const ENV = require("../config/env");
+const { cleanSlug, slugProblem } = require("../utils/slug");
+const Page = require("../models/page.model");
 
 /* ---------- helpers ---------- */
-
-const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])?$/;
 
 const sanitizeSlug = (s) =>
   String(s || "")
@@ -40,6 +40,7 @@ exports.publicGetBySlug = asyncHandler(async (req, res) => {
   delete site.ownerEmployee;
   delete site.lastEditedBy;
   delete site.client;
+  delete site.previousSlugs;
   // filter to only active/approved items
   site.heroSlides = (site.heroSlides || []).filter((s) => s.isActive).sort((a, b) => a.displayOrder - b.displayOrder);
   site.services = (site.services || []).filter((s) => s.isActive).sort((a, b) => a.displayOrder - b.displayOrder);
@@ -106,10 +107,7 @@ exports.createWebsite = asyncHandler(async (req, res) => {
   if (!clientId || !themeId || !slug) {
     return res.status(400).json({ success: false, message: "clientId, themeId, slug required" });
   }
-  const clean = sanitizeSlug(slug);
-  if (!SLUG_RE.test(clean)) {
-    return res.status(400).json({ success: false, message: "Invalid slug" });
-  }
+  const clean = cleanSlug(slug);
 
   // Validate pageType
   const wantedPageType = pageType === "multi" ? "multi" : "single";
@@ -135,8 +133,8 @@ exports.createWebsite = asyncHandler(async (req, res) => {
     });
   }
 
-  const slugTaken = await Website.findOne({ slug: clean });
-  if (slugTaken) return res.status(409).json({ success: false, message: "Slug already taken" });
+  const problem = await slugProblem(clean);
+  if (problem) return res.status(409).json({ success: false, message: problem });
 
   const resolvedSiteName = siteName || client.businessName || client.name;
 
@@ -412,6 +410,7 @@ exports.deleteWebsite = asyncHandler(async (req, res) => {
 
   if (ids.length) await deleteMultiple(ids);
   await ContactSubmission.deleteMany({ website: site._id });
+  await Page.deleteMany({ website: site._id });
   await site.deleteOne();
   await writeAudit(req, { action: "website.delete", targetType: "Website", targetId: site._id, meta: { slug: site.slug } });
   res.json({ success: true, message: "Website deleted" });
@@ -441,10 +440,40 @@ exports.markSubmissionRead = asyncHandler(async (req, res) => {
 /* ---------- check slug availability ---------- */
 
 exports.checkSlug = asyncHandler(async (req, res) => {
-  const clean = sanitizeSlug(req.query.slug || "");
-  if (!clean || !SLUG_RE.test(clean)) {
-    return res.json({ success: true, available: false, reason: "invalid format" });
+  const clean = cleanSlug(req.query.slug);
+  const reason = await slugProblem(clean, /^[a-f0-9]{24}$/.test(String(req.query.except || "")) ? req.query.except : null);
+  res.json({ success: true, available: !reason, slug: clean, ...(reason ? { reason } : {}) });
+});
+
+/* ---------- change the web address ---------- */
+
+/**
+ * PATCH { slug } - moves the website to a new address.
+ * The old address is remembered and redirects, so links already shared (Google profile, WhatsApp...) keep working.
+ */
+exports.changeSlug = asyncHandler(async (req, res) => {
+  const site = await findOwned(req, req.params.id);
+  if (!site) return res.status(404).json({ success: false, message: "Website not found" });
+  const slug = cleanSlug(req.body.slug);
+  const old = site.slug;
+  const liveUrl = `https://${slug}.${ENV.ROOT_DOMAIN}`;
+  if (slug === old) return res.json({ success: true, slug, oldSlug: old, liveUrl, unchanged: true });
+  const problem = await slugProblem(slug, site._id);
+  if (problem) return res.status(409).json({ success: false, message: problem });
+
+  const previousSlugs = [...new Set([...(site.previousSlugs || []), old])].filter((s) => s !== slug);
+  const set = { slug, previousSlugs, lastEditedBy: req.user._id };
+  // SEO links that point at the old address follow along
+  for (const k of ["canonicalUrl", "ogUrl"]) {
+    const v = site.seo?.[k];
+    if (v && v.includes(`//${old}.${ENV.ROOT_DOMAIN}`)) set[`seo.${k}`] = v.replace(`//${old}.${ENV.ROOT_DOMAIN}`, `//${slug}.${ENV.ROOT_DOMAIN}`);
   }
-  const taken = await Website.findOne({ slug: clean });
-  res.json({ success: true, available: !taken, slug: clean });
+  try {
+    await Website.updateOne({ _id: site._id }, { $set: set });
+  } catch (err) {
+    if (err.code === 11000) return res.status(409).json({ success: false, message: "This address is already taken." });
+    throw err;
+  }
+  await writeAudit(req, { action: "website.slug.change", targetType: "Website", targetId: site._id, meta: { from: old, to: slug } });
+  res.json({ success: true, slug, oldSlug: old, liveUrl });
 });

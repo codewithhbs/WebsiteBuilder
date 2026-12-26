@@ -37,12 +37,24 @@ app.use(
     frameguard: false,
   })
 );
-app.use((req, res, next) => {
-  res.setHeader(
-    "Content-Security-Policy",
-    "frame-ancestors 'self' https://gmb.hoverbusinessservices.in https://hoverbusinessservices.in https://hovermedia.in https://www.hovermedia.in https://gmbwebadmin.hovermedia.in https://www.gmbwebadmin.hovermedia.in https://gmbemployee.hovermedia.in;"
-  );
+// Which sites may show our pages in an iframe. More domains: FRAME_ANCESTORS in .env (space separated).
+const FRAME_ANCESTORS = [
+  "'self'",
+  "https://hbssuite.com",
+  "https://www.hbssuite.com",
+  "https://gmb.hoverbusinessservices.in",
+  "https://hoverbusinessservices.in",
+  "https://hovermedia.in",
+  "https://www.hovermedia.in",
+  "https://gmbwebadmin.hovermedia.in",
+  "https://www.gmbwebadmin.hovermedia.in",
+  "https://gmbemployee.hovermedia.in",
+  ...String(process.env.FRAME_ANCESTORS || "").split(/\s+/).filter(Boolean),
+].join(" ");
 
+app.use((req, res, next) => {
+  // theme previews are public demo pages: any panel (white-label domains too) may embed them
+  res.setHeader("Content-Security-Policy", `frame-ancestors ${req.path.startsWith("/themes/") ? "*" : FRAME_ANCESTORS};`);
   next();
 });
 
@@ -141,6 +153,7 @@ app.get("/api/health", (req, res) => {
     success: true,
     status: "ok",
     time: new Date().toISOString(),
+    build: "2026-12-26", // open /api/health to see which code is running
   });
 });
 
@@ -253,39 +266,14 @@ function pageKeyFromPath(p) {
 
 
 // ─────────────────────────────────────────────
-// LOCAL SLUG ROUTE
-// localhost:5400/pooja-enterprises        (single-page or multi homepage)
-// localhost:5400/pooja-enterprises/about  (multi-page sub-page)
-// ─────────────────────────────────────────────
-
-async function serveLocalSlug(slug, pageKey, res) {
-  try {
-    const site = await websiteModel.findOne({ slug, isLive: true });
-    if (!site) return res.status(404).send("Website not found");
-    return serveThemeWithSeo(res, site.themeKey, site, pageKey);
-  } catch (err) {
-    console.error(err);
-    return res.status(500).send("Server Error");
-  }
-}
-
-app.get("/:slug", (req, res) => serveLocalSlug(req.params.slug, "home", res));
-
-app.get("/:slug/:pageKey", (req, res) => {
-  const pageKey = pageKeyFromPath("/" + req.params.pageKey);
-  return serveLocalSlug(req.params.slug, pageKey, res);
-});
-
-
-// ─────────────────────────────────────────────
 // SUBDOMAIN ROUTER
 // pooja-enterprises.hovermedia.in
+// Must run BEFORE the local slug routes: "/about" on a client sub-domain is a page, not a slug.
 // ─────────────────────────────────────────────
 
 app.use(async (req, res, next) => {
   try {
     const host = req.hostname.toLowerCase();
-    console.log("host", host);
 
     const root = process.env.ROOT_DOMAIN;
 
@@ -311,9 +299,22 @@ app.use(async (req, res, next) => {
 
     if (!slug) return next();
 
+    // favicon.ico, robots.txt ... are files, not pages
+    if (/\.[a-z0-9]{2,5}$/i.test(req.path)) return res.status(404).send("Not found");
+
     const site = await websiteModel.findOne({ slug, isLive: true });
 
-    if (!site) return res.status(404).send("Website not found");
+    if (!site) {
+      // the address was changed: send visitors of the old one to the new one
+      const moved = await websiteModel.findOne({ previousSlugs: slug, isLive: true }).select("slug");
+      if (moved) {
+        res.setHeader("Cache-Control", "no-store"); // the address may be changed back later
+        return res.redirect(301, `https://${moved.slug}.${root}${req.originalUrl}`);
+      }
+      return res.status(404).send("Website not found");
+    }
+
+    if (site.pageType !== "multi" && req.path !== "/") return res.status(404).send("Page not found");
 
     const pageKey = site.pageType === "multi" ? pageKeyFromPath(req.path) : "home";
 
@@ -322,6 +323,31 @@ app.use(async (req, res, next) => {
     console.error(err);
     return res.status(500).send("Server Error");
   }
+});
+
+
+// ─────────────────────────────────────────────
+// LOCAL SLUG ROUTE
+// localhost:5400/pooja-enterprises        (single-page or multi homepage)
+// localhost:5400/pooja-enterprises/about  (multi-page sub-page)
+// ─────────────────────────────────────────────
+
+async function serveLocalSlug(slug, pageKey, res) {
+  try {
+    const site = await websiteModel.findOne({ slug, isLive: true });
+    if (!site) return res.status(404).send("Website not found");
+    return serveThemeWithSeo(res, site.themeKey, site, pageKey);
+  } catch (err) {
+    console.error(err);
+    return res.status(500).send("Server Error");
+  }
+}
+
+app.get("/:slug", (req, res) => serveLocalSlug(req.params.slug, "home", res));
+
+app.get("/:slug/:pageKey", (req, res) => {
+  const pageKey = pageKeyFromPath("/" + req.params.pageKey);
+  return serveLocalSlug(req.params.slug, pageKey, res);
 });
 
 

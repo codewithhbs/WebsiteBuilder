@@ -25,11 +25,15 @@ router.post("/websites", site.createWebsite);
 router.patch("/websites/:id/section/:section", upload.any(), site.updateSection);
 router.patch("/websites/:id/theme", site.changeTheme);
 router.patch("/websites/:id/publish", site.togglePublish);
+router.patch("/websites/:id/slug", site.changeSlug);
 
 // hero slides
 router.post("/websites/:id/hero", upload.single("image"), site.addHeroSlide);
 router.patch("/websites/:id/hero/:slideId", upload.single("image"), site.updateHeroSlide);
 router.delete("/websites/:id/hero/:slideId", site.deleteHeroSlide);
+
+// new page of a multi-page site - must stay ABOVE "/websites/:id/:section", which would answer "Invalid section"
+router.post("/websites/:websiteId/pages", page.createPage);
 
 // generic array sections: services | reviews | banners
 router.post(
@@ -61,7 +65,6 @@ router.post("/uploads/image", upload.single("image"), page.uploadSectionImage);
 router.get("/websites/:websiteId/pages", page.listPages);
 router.get("/pages/:id", page.getPage);
 // page CRUD
-router.post("/websites/:websiteId/pages", page.createPage);
 router.patch("/pages/:id", page.updatePage);
 router.delete("/pages/:id", page.deletePage);
 // section CRUD inside a page

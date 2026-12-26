@@ -301,6 +301,9 @@ const WebsiteSchema = new mongoose.Schema(
       trim: true,
     },
 
+    // addresses used before a slug change - they redirect to the current one
+    previousSlugs: { type: [String], default: [], index: true },
+
     client: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Client",
