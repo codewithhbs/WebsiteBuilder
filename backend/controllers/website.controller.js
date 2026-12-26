@@ -383,6 +383,10 @@ exports.changeTheme = asyncHandler(async (req, res) => {
   const theme = await Theme.findById(themeId);
   if (!theme || !theme.isActive) return res.status(404).json({ success: false, message: "Theme not found" });
 
+  if ((theme.pageType || "single") !== (site.pageType || "single")) {
+    return res.status(400).json({ success: false, message: "This theme is for the other website type - convert the website instead." });
+  }
+
   site.theme = theme._id;
   site.themeKey = theme.themeKey;
   site.lastEditedBy = req.user._id;

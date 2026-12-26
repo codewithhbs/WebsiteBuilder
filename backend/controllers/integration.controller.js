@@ -382,3 +382,74 @@ async function applyImages(doc, images) {
   }
 }
 exports.applyImages = applyImages;
+
+
+/* ---------- convert: one page <-> multi-page ---------- */
+
+/** The one-page content in the shape applyMultiPrefill() expects. */
+function prefillFromSite(w) {
+  const byOrder = (a, b) => (a.displayOrder || 0) - (b.displayOrder || 0);
+  // "#contact" is a section on a one-page site, "/contact" a page on a multi-page one
+  const link = (l) => {
+    const m = String(l || "").match(/^#(about|services|contact)$/i);
+    return m ? `/${m[1].toLowerCase()}` : !l || l.startsWith("#") ? "/contact" : l;
+  };
+  const slides = (w.heroSlides || []).filter((x) => x.isActive !== false).sort(byOrder);
+  return {
+    basicInfo: { siteName: w.basicInfo?.siteName, tagline: w.basicInfo?.tagline },
+    business: {},
+    hero: { title: slides[0]?.title, subtitle: slides[0]?.subtitle, ctaText: slides[0]?.ctaText, ctaLink: link(slides[0]?.ctaLink), images: slides.map((x) => x.image?.url).filter(Boolean) },
+    about: { heading: w.about?.heading, shortText: w.about?.shortText, longText: w.about?.longText || w.about?.shortText, highlights: (w.about?.highlights || []).filter(Boolean), image: w.about?.image?.url },
+    services: (w.services || []).filter((x) => x.isActive !== false).sort(byOrder).map((x) => ({ title: x.title, description: x.description, price: x.price, image: x.image?.url })),
+    reviews: (w.reviews || []).filter((x) => x.isApproved !== false).sort(byOrder).map((x) => ({ name: x.name, rating: x.rating, text: x.text })),
+  };
+}
+
+/** What applyMultiPrefill() does not carry over: the hero wording and the service photos. */
+async function carryOverDetails(websiteId, d) {
+  const photos = Object.fromEntries(d.services.filter((x) => x.image).map((x) => [x.title, x.image]));
+  for (const p of await Page.find({ website: websiteId })) {
+    for (const sec of p.sections) {
+      if (p.pageKey === "home" && sec.type === "hero") sec.data = { ...sec.data, ...(d.hero.title ? { title: d.hero.title } : {}), ...(d.hero.subtitle ? { subtitle: d.hero.subtitle } : {}) };
+      if (sec.type === "services" && Array.isArray(sec.data?.items)) sec.data = { ...sec.data, items: sec.data.items.map((it) => (photos[it.title] ? { ...it, image: { url: photos[it.title] } } : it)) };
+    }
+    p.markModified("sections");
+    await p.save();
+  }
+}
+
+/**
+ * PATCH /api/integration/websites/:id/convert { tenantId, themeId }
+ * The theme decides the new type. Same website, same address, stays live.
+ *  one page -> multi: Home / About / Services / Contact are made from the one-page content.
+ *  multi -> one page: the pages are kept (hidden), so converting back brings them back unchanged.
+ */
+exports.convertWebsite = asyncHandler(async (req, res) => {
+  const w = await Website.findOne({ _id: req.params.id, ownerEmployee: req.user._id });
+  if (!w) return res.status(404).json({ success: false, message: "Website not found" });
+  const theme = /^[a-f0-9]{24}$/.test(String(req.body.themeId || "")) ? await Theme.findById(req.body.themeId) : null;
+  if (!theme || !theme.isActive) return res.status(404).json({ success: false, message: "Theme not found" });
+  const to = theme.pageType || "single";
+  const from = w.pageType || "single";
+  if (to === from) return res.status(400).json({ success: false, message: `This website is already ${to === "multi" ? "multi-page" : "one-page"}.` });
+
+  let restored = false;
+  if (to === "multi") {
+    restored = Boolean(await Page.exists({ website: w._id }));
+    if (!restored) {
+      const d = prefillFromSite(w);
+      try {
+        await require("./page.controller").seedDefaultPages(w._id, { siteName: w.basicInfo?.siteName });
+        await applyMultiPrefill(w._id, d);
+        await carryOverDetails(w._id, d);
+      } catch (err) {
+        await Page.deleteMany({ website: w._id }); // the website itself is still untouched
+        throw err;
+      }
+    }
+  }
+  // the pages are ready before the live website switches over
+  const doc = await Website.findByIdAndUpdate(w._id, { $set: { pageType: to, theme: theme._id, themeKey: theme.themeKey, lastEditedBy: req.user._id } }, { new: true });
+  await writeAudit(req, { action: "website.convert", targetType: "Website", targetId: w._id, meta: { from, to, themeKey: theme.themeKey } });
+  res.json({ success: true, site: siteOut(doc), restored });
+});

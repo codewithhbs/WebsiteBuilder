@@ -153,7 +153,7 @@ app.get("/api/health", (req, res) => {
     success: true,
     status: "ok",
     time: new Date().toISOString(),
-    build: "2026-12-26", // open /api/health to see which code is running
+    build: "2026-12-26-convert", // open /api/health to see which code is running
   });
 });
 
